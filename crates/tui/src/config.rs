@@ -218,19 +218,6 @@ pub fn provider_capability(provider: ApiProvider, resolved_model: &str) -> Provi
         };
     }
 
-    if matches!(provider, ApiProvider::Ollama) {
-        return ProviderCapability {
-            provider,
-            resolved_model: resolved_model.to_string(),
-            context_window: 8192,
-            max_output: 4096,
-            thinking_supported: false,
-            cache_telemetry_supported: false,
-            request_payload_mode: RequestPayloadMode::ChatCompletions,
-            alias_deprecation: None,
-        };
-    }
-
     let model_lower = resolved_model.to_ascii_lowercase();
     let alias_deprecation = if matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN) {
         deepseek_alias_deprecation(&model_lower)
@@ -757,6 +744,12 @@ pub struct Config {
     /// DeepSeek reasoning-effort tier: `"off" | "low" | "medium" | "high" | "max"`.
     /// Defaults to `"max"` at runtime if unset.
     pub reasoning_effort: Option<String>,
+    /// Override the auto-detected context window size (in tokens).
+    /// Set this for local models whose names don't carry a `*k` suffix.
+    /// Per-provider override via `[providers.<name>].context_window` takes
+    /// precedence over this global value.
+    #[serde(default)]
+    pub context_window: Option<u32>,
     pub tools_file: Option<String>,
     pub skills_dir: Option<String>,
     pub mcp_config_path: Option<String>,
@@ -1013,6 +1006,11 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub http_headers: Option<HashMap<String, String>>,
+    /// Override the auto-detected context window size for this provider's
+    /// model. Set this when the model name doesn't carry a `*k` suffix.
+    /// Example: `context_window = 131072` for a 128K local model.
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1255,6 +1253,28 @@ impl Config {
                     })
                     .unwrap_or(ApiProvider::Deepseek)
             })
+    }
+
+    /// Resolve the effective context window for the active provider + model.
+    /// Checks (in order): per-provider override, global override, then
+    /// falls back to the auto-detection in `context_window_for_model`.
+    #[must_use]
+    pub fn effective_context_window(&self) -> Option<u32> {
+        // Per-provider override takes highest precedence
+        if let Some(pc) = self.provider_config() {
+            if let Some(cw) = pc.context_window {
+                if cw > 0 {
+                    return Some(cw);
+                }
+            }
+        }
+        // Global override
+        if let Some(cw) = self.context_window {
+            if cw > 0 {
+                return Some(cw);
+            }
+        }
+        None
     }
 
     pub(crate) fn provider_config_for(&self, provider: ApiProvider) -> Option<&ProviderConfig> {
@@ -2512,6 +2532,7 @@ fn merge_config(base: Config, override_cfg: Config) -> Config {
         base_url: override_cfg.base_url.or(base.base_url),
         http_headers: override_cfg.http_headers.or(base.http_headers),
         default_text_model: override_cfg.default_text_model.or(base.default_text_model),
+        context_window: override_cfg.context_window.or(base.context_window),
         reasoning_effort: override_cfg.reasoning_effort.or(base.reasoning_effort),
         tools_file: override_cfg.tools_file.or(base.tools_file),
         skills_dir: override_cfg.skills_dir.or(base.skills_dir),
@@ -2587,6 +2608,7 @@ fn merge_provider_config(base: ProviderConfig, override_cfg: ProviderConfig) -> 
         base_url: override_cfg.base_url.or(base.base_url),
         model: override_cfg.model.or(base.model),
         http_headers: override_cfg.http_headers.or(base.http_headers),
+        context_window: override_cfg.context_window.or(base.context_window),
     }
 }
 
@@ -3164,6 +3186,158 @@ pub fn save_api_key_for(provider: ApiProvider, api_key: &str) -> Result<PathBuf>
     );
 
     Ok(config_path)
+}
+
+/// Save or update a provider configuration in `~/.deepseek/config.toml`.
+///
+/// Writes (or updates) a `[providers.<provider_name>]` section with the given
+/// `base_url`, `model`, and optionally `api_key`. When `api_key` is empty,
+/// the `api_key` field is omitted from the saved table so existing keys are
+/// not accidentally cleared.
+///
+/// Returns the config file path.
+pub fn save_provider_config(provider_name: &str, base_url: &str, model: &str, api_key: &str) -> Result<PathBuf> {
+    let config_path = default_config_path()
+        .context("Failed to resolve config path: home directory not found.")?;
+    ensure_parent_dir(&config_path)?;
+
+    let mut doc: toml::Value = if config_path.exists() {
+        let raw = fs::read_to_string(&config_path)?;
+        toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse config at {}", config_path.display()))?
+    } else {
+        toml::Value::Table(toml::value::Table::new())
+    };
+
+    let table = doc
+        .as_table_mut()
+        .context("Config root must be a TOML table.")?;
+    let providers = table
+        .entry("providers".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()))
+        .as_table_mut()
+        .context("`providers` must be a table.")?;
+    let entry = providers
+        .entry(provider_name.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()))
+        .as_table_mut()
+        .with_context(|| format!("`providers.{}` must be a table.", provider_name))?;
+
+    entry.insert(
+        "base_url".to_string(),
+        toml::Value::String(base_url.to_string()),
+    );
+    entry.insert(
+        "model".to_string(),
+        toml::Value::String(model.to_string()),
+    );
+    if !api_key.is_empty() {
+        entry.insert(
+            "api_key".to_string(),
+            toml::Value::String(api_key.to_string()),
+        );
+    }
+
+    let serialized = toml::to_string_pretty(&doc).context("failed to serialize updated config")?;
+    write_config_file_secure(&config_path, &serialized)
+        .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
+    log_sensitive_event(
+        "credential.save",
+        json!({
+            "backend": "config_file",
+            "provider": provider_name,
+            "config_path": config_path.display().to_string(),
+        }),
+    );
+
+    Ok(config_path)
+}
+
+/// Delete a provider configuration from `~/.deepseek/config.toml`.
+///
+/// Removes the `[providers.<provider_name>]` table. Does nothing if the
+/// provider entry doesn't exist.
+///
+/// Returns the config file path.
+pub fn delete_provider_config(provider_name: &str) -> Result<PathBuf> {
+    let config_path = default_config_path()
+        .context("Failed to resolve config path: home directory not found.")?;
+
+    if !config_path.exists() {
+        return Ok(config_path);
+    }
+
+    ensure_parent_dir(&config_path)?;
+
+    let raw = fs::read_to_string(&config_path)?;
+    let mut doc: toml::Value = toml::from_str(&raw)
+        .with_context(|| format!("Failed to parse config at {}", config_path.display()))?;
+
+    if let Some(table) = doc.as_table_mut()
+        && let Some(providers) = table.get_mut("providers")
+            .and_then(|v| v.as_table_mut())
+    {
+        providers.remove(provider_name);
+    }
+
+    let serialized = toml::to_string_pretty(&doc).context("failed to serialize updated config")?;
+    write_config_file_secure(&config_path, &serialized)
+        .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
+
+    Ok(config_path)
+}
+
+/// List all provider configurations from `~/.deepseek/config.toml`.
+///
+/// Scans the `[providers]` table and returns a `Vec` of tuples:
+/// `(provider_name, base_url, model, has_api_key)`.
+///
+/// Returns an empty `Vec` when the config file or `[providers]` table
+/// doesn't exist.
+pub fn list_provider_configs() -> Result<Vec<(String, String, String, bool)>> {
+    let config_path = match default_config_path() {
+        Some(path) if path.exists() => path,
+        _ => return Ok(Vec::new()),
+    };
+
+    let raw = fs::read_to_string(&config_path)
+        .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
+    let doc: toml::Value = toml::from_str(&raw)
+        .with_context(|| format!("Failed to parse config at {}", config_path.display()))?;
+
+    let providers = match doc.get("providers").and_then(|v| v.as_table()) {
+        Some(t) => t,
+        None => return Ok(Vec::new()),
+    };
+
+    let mut result = Vec::new();
+    for (name, value) in providers {
+        let table = match value.as_table() {
+            Some(t) => t,
+            None => continue,
+        };
+        let base_url = table
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let model = table
+            .get("model")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let has_api_key = table
+            .get("api_key")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|k| !k.is_empty());
+
+        result.push((name.clone(), base_url, model, has_api_key));
+    }
+
+    // Sort by provider name for stable output.
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+
+    Ok(result)
 }
 
 /// Clear the API key from config-file storage.
@@ -5629,9 +5803,12 @@ model = "deepseek-ai/deepseek-v4-pro"
     }
 
     #[test]
-    fn provider_capability_ollama_is_openai_compatible_without_thinking() {
+    fn provider_capability_ollama_uses_model_name_context_detection() {
+        // Ollama no longer hardcodes 8192 — it uses the same context_window_for_model
+        // logic as other providers, which detects *k suffixes and known model families.
         let cap = provider_capability(ApiProvider::Ollama, "deepseek-v3.1:671b");
-        assert_eq!(cap.context_window, 8192);
+        // Non-V4, non-*k model falls back to LEGACY_DEEPSEEK_CONTEXT (128K).
+        assert_eq!(cap.context_window, crate::models::LEGACY_DEEPSEEK_CONTEXT_WINDOW_TOKENS);
         assert_eq!(cap.max_output, 4096);
         assert!(!cap.thinking_supported);
         assert!(!cap.cache_telemetry_supported);

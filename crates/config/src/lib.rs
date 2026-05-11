@@ -93,6 +93,10 @@ pub struct ProviderConfigToml {
     pub model: Option<String>,
     #[serde(default)]
     pub http_headers: BTreeMap<String, String>,
+    /// Override the auto-detected context window size (in tokens).
+    /// Example: `context_window = 131072` for a 128K local model.
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

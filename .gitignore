@@ -81,3 +81,6 @@ apps/
 
 # Maintainer-internal design notes (trade-secret material, never published)
 .private/
+
+# AI-DLC workflow rules (update by re-running setup)
+.aidlc/

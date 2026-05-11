@@ -46,6 +46,13 @@ pub enum HookEvent {
     /// fail or time out are logged but do *not* abort the shell call; they
     /// simply contribute no env vars.
     ShellEnv,
+    /// Triggered before each user message is sent to the LLM. The hook's
+    /// stdout is collected and **prepended to the user message** as
+    /// additional system-level instructions. Use this for dynamic prompt
+    /// injection — language preferences, per-turn context notes, or
+    /// workspace-specific rules computed at runtime. Multiple hooks'
+    /// output is concatenated with newline separators.
+    PromptInject,
 }
 
 impl HookEvent {
@@ -61,6 +68,7 @@ impl HookEvent {
             HookEvent::ModeChange => "mode_change",
             HookEvent::OnError => "on_error",
             HookEvent::ShellEnv => "shell_env",
+            HookEvent::PromptInject => "prompt_inject",
         }
     }
 }
@@ -553,6 +561,48 @@ impl HookExecutor {
             merged.extend(parsed);
         }
         merged
+    }
+
+    /// Run every `PromptInject` hook for this context and collect their
+    /// stdout into a single string. Each hook's output is trimmed and
+    /// separated by a blank line from the next. Failed hooks are logged
+    /// and skipped — they contribute nothing.
+    ///
+    /// The collected text is intended to be prepended to the user's
+    /// message before dispatch, acting as dynamic system-level
+    /// instructions computed at runtime.
+    pub fn collect_prompt_injections(&self, context: &HookContext) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.config.enabled {
+            return String::new();
+        }
+        let hooks = self.config.hooks_for_event(HookEvent::PromptInject);
+        if hooks.is_empty() {
+            return String::new();
+        }
+        let env_vars = context.to_env_vars();
+        for hook in hooks {
+            if !self.matches_condition(hook, context) {
+                continue;
+            }
+            let result = self.execute_sync(hook, &env_vars);
+            if !result.success {
+                tracing::warn!(
+                    target: "hooks",
+                    hook = result.name.as_deref().unwrap_or("(unnamed)"),
+                    event = "prompt_inject",
+                    exit_code = ?result.exit_code,
+                    error = result.error.as_deref().unwrap_or(""),
+                    "prompt_inject hook failed; skipping"
+                );
+                continue;
+            }
+            let trimmed = result.stdout.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+        parts.join("\n\n")
     }
 
     /// Execute all hooks for an event

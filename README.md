@@ -293,6 +293,7 @@ deepseek --model auto "fix this bug"             # auto-select model + thinking
 deepseek --yolo                                  # auto-approve tools
 deepseek auth set --provider deepseek            # save API key
 deepseek doctor                                  # check setup & connectivity
+deepseek providers                               # open provider management modal
 deepseek doctor --json                           # machine-readable diagnostics
 deepseek setup --status                          # read-only setup status
 deepseek setup --tools --plugins                 # scaffold tool/plugin dirs
@@ -398,6 +399,99 @@ Key environment variables:
 | `SSL_CERT_FILE` | Custom CA bundle for corporate proxies |
 
 Set `locale` in `settings.toml`, use `/config locale zh-Hans`, or rely on `LC_ALL`/`LANG` to choose UI chrome and the fallback language sent to V4 models. The latest user message still wins for natural-language reasoning and replies, so Chinese user turns stay Chinese even on an English system locale. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) and [docs/MCP.md](docs/MCP.md).
+
+---
+
+### Provider Manager
+
+`/providers` opens an interactive management modal for all configured API providers.
+List, add, edit, or delete provider configurations without leaving the TUI.
+
+- **List** — all built-in and custom providers with base URL, model, and API key status
+- **Add** (`a`) — register a new custom provider with name, base URL, model, and API key
+- **Edit** (`Enter`) — modify an existing provider's base URL, model, or API key
+- **Delete** (`d`) — remove a provider configuration (with confirmation)
+- **Switch** (`s`) — set the selected provider as the active backend
+
+All changes persist directly to `[providers.<name>]` sections in `~/.deepseek/config.toml`.
+Switch providers at any time with `/provider <name>` or the `/providers` manager.
+
+---
+
+### Hooks — Lifecycle Event Handlers
+
+Hooks run user-defined shell commands at specific lifecycle events. Configure them in
+`~/.deepseek/config.toml` under `[[hooks.hooks]]`:
+
+```toml
+[hooks]
+enabled = true
+
+[[hooks.hooks]]
+event = "session_start"
+command = "echo 'session started' >> ~/.deepseek/hooks.log"
+
+[[hooks.hooks]]
+event = "prompt_inject"
+command = "echo '请始终用简体中文回复，包括思考过程。'"
+```
+
+**Available events** (use `/hooks events` to list in-TUI):
+
+| Event | Fires when |
+|---|---|
+| `session_start` | Session opens |
+| `session_end` | Session closes |
+| `message_submit` | User submits a turn (read-only observer) |
+| `prompt_inject` | User submits a turn — **stdout is prepended to the message** |
+| `tool_call_before` | Before each tool call |
+| `tool_call_after` | After each tool call |
+| `mode_change` | Plan / Agent / YOLO transition |
+| `on_error` | Transport, capacity, or tool error |
+| `shell_env` | Before each `exec_shell` — stdout parsed as `KEY=VALUE` env vars |
+
+**`prompt_inject`** is the dynamic equivalent of Kiro's steering files. The hook's stdout is
+collected and prepended to the user message each turn, enabling runtime-computed
+instructions — language preferences, workspace-specific rules, time-of-day context,
+or per-session notes. Multiple `prompt_inject` hooks' output is joined with blank lines.
+
+See `/hooks list` and `/hooks events` in-TUI for introspection.
+
+---
+
+### Context Window Management
+
+DeepSeek TUI auto-detects your model's context window size from the model name:
+
+- **DeepSeek V4 (`v4-pro`, `v4-flash`)** → 1,048,576 tokens (1M)
+- **`*k` suffix** (e.g. `qwen2.5-coder-128k`, `llama3.1-256k`) → parsed from the name
+- **Other DeepSeek models** → 128,000 tokens (legacy default)
+- **Claude models** → 200,000 tokens
+- **Unknown models** → 128,000 tokens
+
+**For local models** (Ollama, vLLM, SGLang), name your model with the correct `*k` suffix
+so the TUI can detect the window size. For example: `ollama pull qwen2.5-coder:7b` →
+rename/copy the tag as `qwen2.5-coder-128k`.
+
+**For Ollama and other local models**, the context window is now detected from the model
+name (same logic as cloud models). No more hardcoded 8192-token limit.
+
+**Context pressure** is reported in the footer (% of window used). When usage exceeds 80%,
+the TUI warns and offers auto-compaction (`/config auto_compact on`).
+Auto-compaction's 500K-token floor is automatically scaled down for models with
+small context windows (128K-256K), so local models benefit from automatic summarization
+without prematurely hitting context overflow.
+
+**Strategies for small-context models (128K-256K):**
+
+| Strategy | How |
+|---|---|
+| **Name with `*k` suffix** | `qwen2.5-coder-128k` lets the TUI set correct thresholds |
+| **Enable auto-compaction** | `/config auto_compact on` — automatically summarizes old turns at 80% |
+| **Use sub-agents** | Spawn `agent_spawn` sub-agents for independent work; each gets a fresh context |
+| **Use RLM** | `/rlm` processes long inputs in chunks through `deepseek-v4-flash` children |
+| **Compact manually** | Type `/compact` before context pressure triggers |
+| **Start fresh sessions** | Commit work, open a new session for the next task |
 
 ---
 

@@ -763,6 +763,11 @@ pub struct App {
     pub file_tree: Option<crate::tui::file_tree::FileTreeState>,
     #[allow(dead_code)]
     pub compact_threshold: usize,
+    /// Explicit context window override from config. When set, the model-name
+    /// auto-detection is bypassed for both compaction thresholds and context
+    /// percentage display. Set via `context_window = N` in config or
+    /// `[providers.<name>].context_window = N` for per-provider override.
+    pub context_window_override: Option<u32>,
     pub max_input_history: usize,
     pub allow_shell: bool,
     pub max_subagents: usize,
@@ -1210,6 +1215,7 @@ impl App {
         };
         let compact_threshold =
             compaction_threshold_for_model_and_effort(threshold_model, config.reasoning_effort());
+        let context_window_override = config.effective_context_window();
         let reasoning_effort = if auto_model {
             ReasoningEffort::Auto
         } else {
@@ -1369,6 +1375,7 @@ impl App {
             context_panel: settings.context_panel,
             file_tree: None,
             compact_threshold,
+            context_window_override,
             max_input_history,
             allow_shell,
             max_subagents,
@@ -3799,6 +3806,14 @@ impl App {
     }
 
     pub fn update_model_compaction_budget(&mut self) {
+        // If the user set an explicit context_window in config, use 80% of
+        // that value as the compaction threshold instead of relying on
+        // model-name auto-detection.
+        if let Some(override_window) = self.context_window_override {
+            let threshold = (u64::from(override_window) * 80 / 100) as usize;
+            self.compact_threshold = threshold;
+            return;
+        }
         let model = self.effective_model_for_budget().to_string();
         self.compact_threshold =
             compaction_threshold_for_model_and_effort(&model, self.reasoning_effort.api_value());
@@ -3838,10 +3853,25 @@ impl App {
     }
 
     pub fn compaction_config(&self) -> CompactionConfig {
+        // Scale the auto-compaction floor with the model's context window:
+        // - For large-context models (≥500K window): keep the 500K floor
+        //   to protect V4 prefix-cache economics.
+        // - For small-context models (128K-256K local models): remove the
+        //   floor so auto-compaction can fire before context overflow.
+        let auto_floor = if self.compact_threshold >= 400_000 {
+            // Large model — keep the production default (500K).
+            crate::compaction::MINIMUM_AUTO_COMPACTION_TOKENS
+        } else {
+            // Small model — floor at 30% of the threshold so compaction
+            // can trigger well before the 128K-256K window fills up.
+            self.compact_threshold / 3
+        };
+
         CompactionConfig {
             enabled: self.auto_compact,
             token_threshold: self.compact_threshold,
             model: self.model.clone(),
+            auto_floor_tokens: auto_floor,
             ..Default::default()
         }
     }
@@ -3887,12 +3917,14 @@ pub enum AppAction {
     OpenConfigView,
     /// Open the `/model` two-pane picker (Pro/Flash + Off/High/Max).
     OpenModelPicker,
+    /// Open the `/mode` picker modal — Agent/Plan/YOLO.
+    OpenModePicker,
     /// Open the `/provider` picker modal — DeepSeek / NVIDIA NIM / OpenRouter
     /// / Novita with inline API-key prompt for un-configured providers (#52).
     OpenProviderPicker,
-    /// Open the `/mode` picker modal for Agent / Plan / YOLO.
-    OpenModePicker,
-    /// Open the `/statusline` multi-select picker for footer items.
+    /// Open the `/providers` management modal — list, add, edit, delete
+    /// provider configurations in a single view.
+    OpenProviderManager,    /// Open the `/statusline` multi-select picker for footer items.
     OpenStatusPicker,
     /// Open the `/feedback` picker for GitHub issue/security destinations.
     OpenFeedbackPicker,

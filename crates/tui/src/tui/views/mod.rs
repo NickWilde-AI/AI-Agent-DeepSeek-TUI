@@ -32,6 +32,7 @@ pub enum ModalKind {
     ModelPicker,
     ProviderPicker,
     ModePicker,
+    ProviderManager,
     FilePicker,
     StatusPicker,
     FeedbackPicker,
@@ -156,6 +157,26 @@ pub enum ViewEvent {
     /// Emitted by the `/mode` picker when the user chooses a mode.
     ModeSelected {
         mode: crate::tui::app::AppMode,
+    },
+    /// Emitted by the `/providers` manager when the user saves a provider
+    /// config. The handler should persist via `save_provider_config` and
+    /// refresh the provider list.
+    ProviderManagerApplied {
+        provider: String,
+        base_url: String,
+        model: String,
+        api_key: String,
+    },
+    /// Emitted by the `/providers` manager when the user switches the
+    /// active provider. The handler should perform the same switch as
+    /// `AppAction::SwitchProvider`.
+    ProviderManagerSwitchTo {
+        provider: String,
+    },
+    /// Emitted by the `/providers` manager when the user deletes a
+    /// provider config. The handler should call `delete_provider_config`.
+    ProviderManagerDelete {
+        provider: String,
     },
     /// Emitted by the `/statusline` picker every time the user toggles an
     /// item (live preview) and once more on Enter (final). The handler

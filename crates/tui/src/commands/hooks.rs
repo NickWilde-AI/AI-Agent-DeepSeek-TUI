@@ -63,6 +63,14 @@ fn events() -> CommandResult {
             HookEvent::OnError,
             "fires on transport / capacity / tool errors",
         ),
+        (
+            HookEvent::ShellEnv,
+            "fires before each exec_shell to inject env vars",
+        ),
+        (
+            HookEvent::PromptInject,
+            "fires before each user message to inject dynamic instructions",
+        ),
     ];
     for (event, desc) in ordered {
         out.push_str(&format!("  - `{}` — {desc}\n", event_label(event)));
@@ -139,6 +147,7 @@ fn event_label(event: HookEvent) -> &'static str {
         HookEvent::ModeChange => "mode_change",
         HookEvent::OnError => "on_error",
         HookEvent::ShellEnv => "shell_env",
+        HookEvent::PromptInject => "prompt_inject",
     }
 }
 

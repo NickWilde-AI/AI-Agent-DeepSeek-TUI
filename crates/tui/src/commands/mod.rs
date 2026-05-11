@@ -19,6 +19,7 @@ mod memory;
 mod network;
 mod note;
 mod provider;
+mod providers;
 mod queue;
 mod rename;
 mod restore;
@@ -177,6 +178,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "provider",
         aliases: &[],
         usage: "/provider [name]",
+        description_id: MessageId::CmdProviderDescription,
+    },
+    CommandInfo {
+        name: "providers",
+        aliases: &[],
+        usage: "/providers",
         description_id: MessageId::CmdProviderDescription,
     },
     CommandInfo {
@@ -517,6 +524,7 @@ pub fn execute(cmd: &str, app: &mut App) -> CommandResult {
         "model" => core::model(app, arg),
         "models" => core::models(app),
         "provider" => provider::provider(app, arg),
+        "providers" => providers::providers(app, arg),
         "queue" | "queued" => queue::queue(app, arg),
         "stash" | "park" => stash::stash(app, arg),
         "hooks" | "hook" => hooks::hooks(app, arg),

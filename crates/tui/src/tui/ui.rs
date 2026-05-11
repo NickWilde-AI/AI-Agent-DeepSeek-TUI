@@ -3885,6 +3885,24 @@ async fn dispatch_user_message(
         cwd.clone(),
     );
     let content = queued_message_content_for_app(app, &message, cwd);
+
+    // #prompt_inject: run PromptInject hooks and prepend their
+    // output to the user message as dynamic instructions.
+    let content = if app
+        .hooks
+        .has_hooks_for_event(HookEvent::PromptInject)
+    {
+        let context = app.base_hook_context().with_message(&message.display);
+        let injected = app.hooks.collect_prompt_injections(&context);
+        if injected.is_empty() {
+            content
+        } else {
+            format!("{injected}\n\n---\n\n{content}")
+        }
+    } else {
+        content
+    };
+
     let message_index = app.api_messages.len();
     app.system_prompt = Some(
         prompts::system_prompt_for_mode_with_context_skills_and_session(
@@ -4855,6 +4873,12 @@ async fn apply_command_result(
                         ));
                 }
             }
+            AppAction::OpenProviderManager => {
+                if app.view_stack.top_kind() != Some(ModalKind::ProviderManager) {
+                    app.view_stack
+                        .push(crate::tui::provider_manager::ProviderManagerView::new(app));
+                }
+            }
             AppAction::OpenStatusPicker => {
                 if app.view_stack.top_kind() != Some(ModalKind::StatusPicker) {
                     app.view_stack
@@ -5269,6 +5293,24 @@ async fn steer_user_message(
         cwd.clone(),
     );
     let content = queued_message_content_for_app(app, &message, cwd);
+
+    // #prompt_inject: run PromptInject hooks and prepend their
+    // output to the user message as dynamic instructions.
+    let content = if app
+        .hooks
+        .has_hooks_for_event(HookEvent::PromptInject)
+    {
+        let context = app.base_hook_context().with_message(&message.display);
+        let injected = app.hooks.collect_prompt_injections(&context);
+        if injected.is_empty() {
+            content
+        } else {
+            format!("{injected}\n\n---\n\n{content}")
+        }
+    } else {
+        content
+    };
+
     let message_index = app.api_messages.len();
 
     engine_handle.steer(content.clone()).await?;
@@ -6119,6 +6161,70 @@ async fn handle_view_events(
             ViewEvent::ModeSelected { mode } => {
                 let msg = commands::switch_mode(app, mode);
                 app.add_message(HistoryCell::System { content: msg });
+            }
+            ViewEvent::ProviderManagerApplied {
+                provider,
+                base_url,
+                model,
+                api_key,
+            } => {
+                match crate::config::save_provider_config(&provider, &base_url, &model, &api_key) {
+                    Ok(path) => {
+                        app.status_message =
+                            Some(format!("Saved provider \"{provider}\" to {}.", path.display()));
+                        // Also update the in-memory config so subsequent provider
+                        // switches pick up the new base_url / model without
+                        // requiring a config reload.
+                        if let Some(target) = crate::config::ApiProvider::parse(&provider) {
+                            let providers = config.providers.get_or_insert_default();
+                            let entry = match target {
+                                crate::config::ApiProvider::Deepseek => &mut providers.deepseek,
+                                crate::config::ApiProvider::DeepseekCN => &mut providers.deepseek_cn,
+                                crate::config::ApiProvider::NvidiaNim => &mut providers.nvidia_nim,
+                                crate::config::ApiProvider::Openai => &mut providers.openai,
+                                crate::config::ApiProvider::Openrouter => &mut providers.openrouter,
+                                crate::config::ApiProvider::Novita => &mut providers.novita,
+                                crate::config::ApiProvider::Fireworks => &mut providers.fireworks,
+                                crate::config::ApiProvider::Sglang => &mut providers.sglang,
+                                crate::config::ApiProvider::Vllm => &mut providers.vllm,
+                                crate::config::ApiProvider::Ollama => &mut providers.ollama,
+                            };
+                            if !base_url.is_empty() {
+                                entry.base_url = Some(base_url.clone());
+                            }
+                            if !model.is_empty() {
+                                entry.model = Some(model.clone());
+                            }
+                            if !api_key.is_empty() {
+                                entry.api_key = Some(api_key.clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.status_message = Some(format!("Failed to save provider: {e}"));
+                    }
+                }
+            }
+            ViewEvent::ProviderManagerSwitchTo { provider } => {
+                if let Some(target) = crate::config::ApiProvider::parse(&provider) {
+                    switch_provider(app, engine_handle, config, target, None).await;
+                } else {
+                    app.status_message =
+                        Some(format!("Unknown provider \"{provider}\". Use /provider <name> to switch."));
+                }
+            }
+            ViewEvent::ProviderManagerDelete { provider } => {
+                match crate::config::delete_provider_config(&provider) {
+                    Ok(path) => {
+                        app.status_message = Some(format!(
+                            "Deleted provider \"{provider}\" from {}.",
+                            path.display()
+                        ));
+                    }
+                    Err(e) => {
+                        app.status_message = Some(format!("Failed to delete provider: {e}"));
+                    }
+                }
             }
             ViewEvent::BacktrackStep { direction } => {
                 app.backtrack.step(direction);
@@ -7656,7 +7762,9 @@ fn estimated_context_tokens(app: &App) -> Option<i64> {
 }
 
 fn context_usage_snapshot(app: &App) -> Option<(i64, u32, f64)> {
-    let max = context_window_for_model(app.effective_model_for_budget())?;
+    let max = app
+        .context_window_override
+        .or_else(|| context_window_for_model(app.effective_model_for_budget()))?;
     let max_i64 = i64::from(max);
     let reported = app
         .session

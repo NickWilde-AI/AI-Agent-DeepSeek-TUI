@@ -104,6 +104,123 @@ If a contribution is itself a prompt-injection attempt or otherwise acting in ba
 - **Sub-agents**: Single model-callable surface is `agent_spawn` (returns an `agent_id` immediately; parent keeps working) plus `agent_wait` / `agent_result` / `agent_cancel` / `agent_list` / `agent_send_input` / `agent_resume` / `agent_assign`. The old `agent_swarm` / `spawn_agents_on_csv` / `/swarm` surface was removed in v0.8.5 (#336).
 - **`rlm` tool** (`crates/tui/src/tools/rlm.rs`): a sandboxed Python REPL where a sub-LLM can call in-REPL helpers (`llm_query()`, `llm_query_batched()`, `rlm_query()`, `rlm_query_batched()`) — those `*_query` names are **Python helpers inside the REPL**, not separately-registered model-visible tools. Always loaded across all modes.
 
+## Codebase Knowledge Graph (Graphify)
+
+This project uses Graphify for codebase analysis. A knowledge graph is pre-built
+in `report/deepseek-tui/` (10,030 nodes, 34 communities). **Query the graph first,
+read files second.**
+
+### Available graph queries
+
+| Question type | Command |
+|---|---|
+| "What depends on X?" | `/tmp/graphify explain "crates.tui.app.App"` |
+| "How does A reach B?" | `/tmp/graphify path "crates.tui.app" "crates.config"` |
+| "Find modules matching pattern" | `/tmp/graphify query "crates.tui.src.tui.*"` |
+| "What are the hotspots?" | Read `report/deepseek-tui/architecture_report.md` top-20 |
+| "Rebuild the graph" | `/tmp/graphify run --config graphify.toml` |
+
+### Graph-first rule
+
+Before reading a source file with `read_file`, first check the graph:
+- `grep_files` for targeted pattern search (lightweight)
+- `/tmp/graphify explain <node>` for structural context (dependencies, dependents)
+- `/tmp/graphify path <A> <B>` for dependency chains
+
+This prevents re-reading large files when the graph already has the answer.
+
+## Small-Context Models (≤ 256K)
+
+When running on local / self-hosted models with limited context windows
+(128K–256K, common with Ollama / vLLM / SGLang), large file reads can
+overflow the context before any useful work happens. Follow these rules
+without the user having to ask:
+
+- **Files > 500 lines**: read via `agent_spawn` sub-agent, not via
+  direct `read_file`. The sub-agent gets a fresh context, reads the file,
+  and returns a structured summary. The parent session only sees the
+  summary — never the raw file body.
+- **Files ≤ 500 lines**: direct `read_file` is fine.
+- **"Read the whole codebase" / "understand the architecture"**: spawn
+  multiple sub-agents in parallel (`agent_spawn` × N), one per module or
+  directory. Each returns its own summary. The parent synthesizes.
+- **`grep_files` for pattern search**: always prefer `grep_files` over
+  reading whole files. Search gives matching lines with context — far
+  fewer tokens than the full file.
+- **`rlm` for batch analysis**: when 10+ files need categorisation or
+  extraction, use `rlm` with `llm_query_batched`. It processes in
+  parallel in a fresh context.
+
+The user should never have to say "use a sub-agent". The AI detects file
+size and context limits and routes automatically.
+
+### Progressive Codebase Analysis
+
+When the user wants to **learn / understand a large codebase** (AOSP, Linux
+kernel, Chromium, large Rust workspace, …), do NOT attempt to read
+everything in one session. Instead:
+
+1. **Decompose into subsystems** — identify 3–8 logically independent
+   sub-areas (e.g. "Binder driver", "Binder userspace", "ServiceManager").
+2. **One subsystem per session** — spawn sub-agents to read the relevant
+   files for that subsystem only. Each sub-agent reads deeply within
+   its scope, using its full context window.
+3. **Write analysis to disk** — save structured markdown analyses to
+   `docs/aosp/` (or equivalent per-project directory). Include:
+   - Architecture overview (which files, how they connect)
+   - Key data structures and their lifetimes
+   - Call chains and error-handling paths
+   - Discovered invariants / undocumented constraints
+4. **Next session reuses prior work** — when the user returns and says
+   "continue the analysis", read the existing `docs/aosp/*.md` files
+   first (cheap — they're summaries, not raw source), then proceed to
+   the next subsystem.
+5. **Cross-subsystem synthesis** — after 2+ subsystems are documented,
+   offer to write a synthesis document that connects them (e.g.
+   `docs/aosp/binder-architecture.md`).
+
+The user never has to say "persist this" or "use a sub-agent". They
+just say "analyze the Binder subsystem" and the AI handles chunking,
+sub-agent dispatch, and file persistence automatically.
+
+**Obsidian-native analysis docs.** All generated analysis files in
+`docs/aosp/` (or equivalent) MUST use:
+
+- `[[wiki-links]]` to cross-reference between analysis documents
+  (e.g. "the driver layer (see [[binder-driver]]) communicates with…")
+- `mermaid` diagrams for architecture overviews, call chains, and
+  component relationships
+- YAML frontmatter with `tags:` for categorization (e.g.
+  `tags: [binder, kernel, driver]`)
+
+This makes the analysis directory directly openable as an Obsidian
+vault — graph view shows document relationships automatically, and
+`[[backlinks]]` let the user navigate the same way the AI does.
+
+### Illustration
+
+````markdown
+---
+tags: [binder, kernel, driver]
+---
+# Binder Driver Analysis
+
+## Overview
+
+The Binder driver ([[binder-driver]]) is the kernel-side component that
+handles IPC between processes. It works with [[binder-userspace]]
+through ioctl calls.
+
+## Architecture
+
+```mermaid
+graph TD
+    A[Application] -->|ioctl| B[Binder Driver]
+    B -->|mmap| C[Shared Memory]
+    B -->|wake-up| D[ServiceManager]
+```
+````
+
 ## Session Longevity (Critical)
 
 Long sessions in DeepSeek TUI WILL degrade and crash if you work sequentially. The session accumulates every message and tool result in `api_messages` and `history` with **no automatic pruning** (auto-compaction is disabled by default since v0.6.6). Session saves serialize the entire bloated array to disk.
@@ -123,3 +240,7 @@ Long sessions in DeepSeek TUI WILL degrade and crash if you work sequentially. T
 6. **After every 3 turns, check:** context under 60%? Sub-agents still running? PRs ready to push? `cargo check` still passes?
 
 **The "mismanaged genius" problem:** The system prompt was written for a less capable model and treats sub-agents, RLM, and parallel execution as specialty escape hatches. The model *can* do all of this — the prompt just doesn't encourage it strongly enough. We fixed this in v0.8.6 (see `PROMPT_ANALYSIS.md`).
+
+## AI-DLC Integration
+
+When the user invokes AI-DLC, read and follow `.aidlc/aws-aidlc-rules/core-workflow.md` to start the workflow.
