@@ -15,12 +15,15 @@ use ratatui::{
 };
 
 use crate::palette::{self, ColorDepth, PaletteMode};
+use crate::tui::defer_flush::FlushGate;
 
 #[derive(Debug)]
 pub(crate) struct ColorCompatBackend<W: Write> {
     inner: CrosstermBackend<W>,
     depth: ColorDepth,
     palette_mode: PaletteMode,
+    /// When set, `flush()` is deferred until [`Self::commit_frame_flush`].
+    flush_gate: Option<FlushGate>,
     /// During a resize event the terminal emulator may report stale dimensions
     /// for a brief window (observed on macOS Terminal.app and Windows ConHost).
     /// Forcing the expected size prevents ratatui's internal `autoresize` from
@@ -29,12 +32,31 @@ pub(crate) struct ColorCompatBackend<W: Write> {
 }
 
 impl<W: Write> ColorCompatBackend<W> {
-    pub(crate) fn new(writer: W, depth: ColorDepth, palette_mode: PaletteMode) -> Self {
+    pub(crate) fn new(
+        writer: W,
+        depth: ColorDepth,
+        palette_mode: PaletteMode,
+        flush_gate: Option<FlushGate>,
+    ) -> Self {
         Self {
             inner: CrosstermBackend::new(writer),
             depth,
             palette_mode,
+            flush_gate,
             forced_size: None,
+        }
+    }
+
+    /// Flush one coalesced frame to the terminal (Electron / Tabby path).
+    pub(crate) fn commit_frame_flush(&mut self) -> io::Result<()> {
+        if let Some(gate) = &self.flush_gate {
+            if gate.take_pending() {
+                Backend::flush(&mut self.inner)
+            } else {
+                Ok(())
+            }
+        } else {
+            Backend::flush(&mut self.inner)
         }
     }
 
@@ -57,7 +79,12 @@ impl<W: Write> Write for ColorCompatBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.inner)
+        if let Some(gate) = &self.flush_gate {
+            gate.mark_pending();
+            Ok(())
+        } else {
+            Write::flush(&mut self.inner)
+        }
     }
 }
 
@@ -100,11 +127,34 @@ impl<W: Write> Backend for ColorCompatBackend<W> {
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.inner.clear()
+        if crate::terminal_compat::electron_like_terminal() {
+            // Electron terminals (Tabby, VS Code, …) render on every write
+            // syscall (xterm.js). The upstream CrosstermBackend::clear() uses
+            // `execute!` which calls `flush()` after writing `\x1b[2J`. That
+            // flush forces a single blank-frame render before the subsequent
+            // `draw()` can paint the real content — visible flicker.
+            //
+            // Queue the clear without flushing so it batches with the draw.
+            self.inner.write_all(b"\x1b[2J")
+        } else {
+            self.inner.clear()
+        }
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.inner.clear_region(clear_type)
+        if crate::terminal_compat::electron_like_terminal() {
+            // Same rationale as clear(): queue without flushing so the
+            // region-clear escape batches with the next draw.
+            match clear_type {
+                ClearType::All => self.inner.write_all(b"\x1b[2J"),
+                ClearType::AfterCursor => self.inner.write_all(b"\x1b[J"),
+                ClearType::BeforeCursor => self.inner.write_all(b"\x1b[1J"),
+                ClearType::CurrentLine => self.inner.write_all(b"\x1b[2K"),
+                ClearType::UntilNewLine => self.inner.write_all(b"\x1b[K"),
+            }
+        } else {
+            self.inner.clear_region(clear_type)
+        }
     }
 
     fn size(&self) -> io::Result<Size> {
@@ -119,7 +169,12 @@ impl<W: Write> Backend for ColorCompatBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.inner)
+        if let Some(gate) = &self.flush_gate {
+            gate.mark_pending();
+            Ok(())
+        } else {
+            Backend::flush(&mut self.inner)
+        }
     }
 }
 
@@ -182,7 +237,7 @@ mod tests {
     fn ansi256_backend_output_does_not_emit_truecolor_sgr() {
         let writer = SharedWriter::default();
         let capture = writer.0.clone();
-        let mut backend = ColorCompatBackend::new(writer, ColorDepth::Ansi256, PaletteMode::Dark);
+        let mut backend = ColorCompatBackend::new(writer, ColorDepth::Ansi256, PaletteMode::Dark, None);
         let mut cell = Cell::default();
         cell.set_symbol("x")
             .set_fg(Color::Rgb(53, 120, 229))
@@ -210,7 +265,7 @@ mod tests {
     #[test]
     fn backend_palette_mode_can_follow_runtime_theme_changes() {
         let writer = SharedWriter::default();
-        let mut backend = ColorCompatBackend::new(writer, ColorDepth::TrueColor, PaletteMode::Dark);
+        let mut backend = ColorCompatBackend::new(writer, ColorDepth::TrueColor, PaletteMode::Dark, None);
 
         assert_eq!(backend.palette_mode, PaletteMode::Dark);
         backend.set_palette_mode(PaletteMode::Light);

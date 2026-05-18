@@ -1261,18 +1261,17 @@ impl Config {
     #[must_use]
     pub fn effective_context_window(&self) -> Option<u32> {
         // Per-provider override takes highest precedence
-        if let Some(pc) = self.provider_config() {
-            if let Some(cw) = pc.context_window {
-                if cw > 0 {
-                    return Some(cw);
-                }
-            }
+        if let Some(pc) = self.provider_config()
+            && let Some(cw) = pc.context_window
+            && cw > 0
+        {
+            return Some(cw);
         }
         // Global override
-        if let Some(cw) = self.context_window {
-            if cw > 0 {
-                return Some(cw);
-            }
+        if let Some(cw) = self.context_window
+            && cw > 0
+        {
+            return Some(cw);
         }
         None
     }

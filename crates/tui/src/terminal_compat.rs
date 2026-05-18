@@ -23,11 +23,11 @@ pub fn electron_like_terminal() -> bool {
         ("TERM_PROGRAM", std::env::var("TERM_PROGRAM").ok()),
         ("LC_TERMINAL", std::env::var("LC_TERMINAL").ok()),
     ] {
-        if let Some(v) = value {
-            if electron_like_term_name(&v) {
-                tracing::debug!(%key, term = %v, "electron-like terminal detected");
-                return true;
-            }
+        if let Some(v) = value
+            && electron_like_term_name(&v)
+        {
+            tracing::debug!(%key, term = %v, "electron-like terminal detected");
+            return true;
         }
     }
 
@@ -43,12 +43,56 @@ pub fn electron_like_terminal() -> bool {
         }
     }
 
+    if parent_process_is_electron_host() {
+        tracing::debug!("electron-like terminal detected via parent process name");
+        return true;
+    }
+
+    false
+}
+
+/// macOS/Linux: Tabby often runs shells without setting `TERM_PROGRAM=Tabby`.
+#[must_use]
+fn parent_process_is_electron_host() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::parent_id;
+        let ppid = parent_id();
+        if ppid <= 1 {
+            return false;
+        }
+        let output = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &ppid.to_string()])
+            .output();
+        if let Ok(out) = output {
+            let name = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return [
+                "tabby", "electron", "code helper", "cursor", "hyper",
+            ]
+            .iter()
+            .any(|needle| name.contains(needle));
+        }
+    }
     false
 }
 
 /// Whether to emit DEC 2026 synchronized-update wrappers around full frames.
 #[must_use]
 pub fn supports_synchronized_output() -> bool {
+    !electron_like_terminal()
+}
+
+/// Whether viewport resets can interleave a `flush()` between the origin-reset
+/// escape and the following `terminal.clear()`. Electron / webview-backed
+/// terminals (Tabby, VS Code, Hyper, Cursor, …) do NOT tolerate this — the
+/// intermediate flush forces a visible blank frame before the clear can act.
+///
+/// When this returns `false`, callers should skip the `TERMINAL_ORIGIN_RESET +
+/// flush` preamble and rely solely on ratatui's diff-based `terminal.clear()`.
+/// On the alt-screen buffer this is safe because no child-process scroll-region
+/// leakage can persist across frames.
+#[must_use]
+pub fn use_viewport_reset_with_flush() -> bool {
     !electron_like_terminal()
 }
 
@@ -151,5 +195,21 @@ mod tests {
         assert!(!electron_like_terminal());
         assert!(supports_synchronized_output());
         clear_electron_env();
+    }
+
+    #[test]
+    fn electron_terminals_skip_viewport_flush() {
+        let _g = env_guard();
+        clear_electron_env();
+        // SAFETY: serialised by env_guard.
+        unsafe {
+            std::env::set_var("TERM_PROGRAM", "Tabby");
+        }
+        // Tabby should NOT use the viewport-reset-with-flush pattern.
+        assert!(!use_viewport_reset_with_flush());
+        clear_electron_env();
+
+        // WezTerm (non-Electron) SHOULD use it.
+        assert!(use_viewport_reset_with_flush());
     }
 }

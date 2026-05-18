@@ -1,7 +1,7 @@
 //! TUI event loop and rendering logic for `DeepSeek` CLI.
 
 use std::collections::HashSet;
-use std::io::{self, Stdout, Write};
+use std::io::{self, BufWriter, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -138,7 +138,7 @@ const WORKSPACE_CONTEXT_REFRESH_SECS: u64 = 15;
 const SIDEBAR_VISIBLE_MIN_WIDTH: u16 = 100;
 const DEFAULT_TERMINAL_PROBE_TIMEOUT_MS: u64 = 500;
 
-type AppTerminal = Terminal<ColorCompatBackend<Stdout>>;
+use super::terminal_backend::AppTerminal;
 // Reset scroll region (`\x1b[r`), origin mode (`\x1b[?6l`), and home the cursor
 // (`\x1b[H`) before letting ratatui's diff renderer repaint. The destructive
 // `\x1b[2J\x1b[3J` pair was previously appended here to also wipe the visible
@@ -251,7 +251,23 @@ pub async fn run_tui(config: &Config, options: TuiOptions) -> Result<()> {
         ?palette_mode,
         "terminal color profile detected"
     );
-    let backend = ColorCompatBackend::new(stdout, color_depth, palette_mode);
+    // Wrap stdout in a large BufWriter so the entire frame (often 50-100 KB
+    // of ANSI escape sequences) stays in one buffer and reaches the terminal
+    // in a single write syscall. Electron / xterm.js terminals re-render on
+    // every write boundary, so mid-frame auto-flushes cause visible tearing.
+    const BACKEND_BUF_CAPACITY: usize = 256 * 1024; // 256 KB
+    let electron_host = crate::terminal_compat::electron_like_terminal();
+    let flush_gate = crate::tui::defer_flush::FlushGate::new();
+    let flush_gate_for_backend = electron_host.then_some(flush_gate.clone());
+    let buf_writer = BufWriter::with_capacity(BACKEND_BUF_CAPACITY, stdout);
+    let defer_writer =
+        crate::tui::defer_flush::DeferFlushWriter::new(buf_writer, electron_host, flush_gate);
+    let backend = ColorCompatBackend::new(
+        defer_writer,
+        color_depth,
+        palette_mode,
+        flush_gate_for_backend,
+    );
     let mut terminal = Terminal::new(backend)?;
     reset_terminal_viewport(&mut terminal)?;
     let event_broker = EventBroker::new();
@@ -5812,8 +5828,9 @@ fn draw_app_frame_inner(
     // synchronized-update mode (screen frozen).
     let result = (|| -> Result<()> {
         if full_repaint {
+            // Upstream v0.8.39: never flush between origin reset and clear — slow
+            // / Electron terminals paint the transient blank frame (Tabby flicker).
             terminal.backend_mut().write_all(TERMINAL_ORIGIN_RESET)?;
-            terminal.backend_mut().flush()?;
             terminal.clear()?;
         }
         terminal.draw(|f| render(f, app))?;
@@ -5824,7 +5841,7 @@ fn draw_app_frame_inner(
     if sync_output {
         let _ = terminal.backend_mut().write_all(END_SYNC_UPDATE);
     }
-    let _ = terminal.backend_mut().flush();
+    terminal.backend_mut().commit_frame_flush()?;
     result
 }
 
@@ -6773,6 +6790,12 @@ fn resume_terminal(
     enable_raw_mode()?;
     if use_alt_screen {
         execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+        // Electron terminals (Tabby, VS Code, …) need an extra frame to
+        // paint the alt-screen before we flood CSI sequences — without this
+        // the host compositor may show a visible tear on buffer-switch.
+        if crate::terminal_compat::electron_like_terminal() {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
     }
     recover_terminal_modes(
         terminal.backend_mut(),
@@ -6804,16 +6827,14 @@ fn reset_terminal_viewport(terminal: &mut AppTerminal) -> Result<()> {
 
     let result = (|| -> Result<()> {
         terminal.backend_mut().write_all(TERMINAL_ORIGIN_RESET)?;
-        terminal.backend_mut().flush()?;
         terminal.clear()?;
         Ok(())
     })();
 
-    // Always end the synchronized update, regardless of success or failure.
     if sync_output {
         let _ = terminal.backend_mut().write_all(END_SYNC_UPDATE);
     }
-    let _ = terminal.backend_mut().flush();
+    terminal.backend_mut().commit_frame_flush()?;
     result
 }
 

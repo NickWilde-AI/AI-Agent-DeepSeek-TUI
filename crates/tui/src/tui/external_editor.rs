@@ -11,7 +11,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Stdout, Write};
+use std::io::{self, BufWriter, Stdout, Write};
 use std::process::Command;
 
 use crossterm::{
@@ -123,7 +123,7 @@ pub fn run_editor_raw(seed: &str) -> io::Result<EditorOutcome> {
 /// On any error (raw-mode toggle, IO, editor spawn failure), the function
 /// still attempts to fully restore the terminal before returning.
 pub(crate) fn spawn_editor_for_input(
-    terminal: &mut Terminal<ColorCompatBackend<Stdout>>,
+    terminal: &mut super::terminal_backend::AppTerminal,
     use_alt_screen: bool,
     use_mouse_capture: bool,
     use_bracketed_paste: bool,
