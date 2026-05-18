@@ -312,18 +312,15 @@ impl Settings {
     /// changing them mid-session has no effect because settings are
     /// only re-read on `Settings::load()`.
     pub fn apply_env_overrides(&mut self) {
-        if env_truthy("NO_ANIMATIONS") {
+        if crate::terminal_compat::should_force_low_motion() {
             self.low_motion = true;
             self.fancy_animations = false;
         }
-        // VS Code's integrated terminal sets TERM_PROGRAM=vscode. Its
-        // compositor cannot keep up with 120 FPS redraws and produces rapid
-        // flickering (#1356). Drop to the 30 FPS low-motion cap automatically.
-        // Like NO_ANIMATIONS above, this unconditionally overrides any
-        // disk-loaded value — consistent precedence: env signals always win.
-        if std::env::var("TERM_PROGRAM").as_deref() == Ok("vscode") {
-            self.low_motion = true;
-            self.fancy_animations = false;
+        // Electron/webview terminals (VS Code, Tabby, Hyper, Cursor, …) also
+        // benefit from calmer transcript/tool rendering (#1356, Tabby flicker).
+        if crate::terminal_compat::electron_like_terminal() {
+            self.calm_mode = true;
+            self.paste_burst_detection = false;
         }
     }
 
@@ -697,16 +694,6 @@ fn normalize_sidebar_focus(value: &str) -> &str {
 /// common truthy spellings (`1`, `true`, `yes`, `on`) case-
 /// insensitively. Used by [`Settings::apply_env_overrides`] for
 /// platform a11y signals like `NO_ANIMATIONS`.
-fn env_truthy(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn vscode_term_program_forces_low_motion_on() {
+    fn electron_term_program_forces_low_motion_on() {
         let _g = term_program_test_guard();
         let prev = std::env::var_os("TERM_PROGRAM");
         // SAFETY: serialised by the guard.
@@ -937,6 +924,29 @@ mod tests {
             !settings.fancy_animations,
             "TERM_PROGRAM=vscode must disable fancy_animations"
         );
+        assert!(settings.calm_mode, "electron terminals enable calm_mode");
+        // SAFETY: cleanup under the guard.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("TERM_PROGRAM", v),
+                None => std::env::remove_var("TERM_PROGRAM"),
+            }
+        }
+    }
+
+    #[test]
+    fn tabby_term_program_forces_low_motion_on() {
+        let _g = term_program_test_guard();
+        let prev = std::env::var_os("TERM_PROGRAM");
+        // SAFETY: serialised by the guard.
+        unsafe {
+            std::env::set_var("TERM_PROGRAM", "Tabby");
+        }
+        let mut settings = Settings::default();
+        settings.apply_env_overrides();
+        assert!(settings.low_motion, "Tabby must enable low_motion");
+        assert!(!settings.fancy_animations);
+        assert!(settings.calm_mode);
         // SAFETY: cleanup under the guard.
         unsafe {
             match prev {

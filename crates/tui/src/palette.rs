@@ -430,6 +430,7 @@ impl ColorDepth {
             if term_program.contains("iterm")
                 || term_program.contains("wezterm")
                 || term_program.contains("vscode")
+                || term_program.contains("tabby")
                 || term_program.contains("warp")
             {
                 return Self::TrueColor;

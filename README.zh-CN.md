@@ -1,3 +1,7 @@
+# AI-Agent-DeepSeek-TUI
+
+> **NickWilde-AI 维护分支**：在 [DeepSeek TUI](https://github.com/Hmbown/DeepSeek-TUI) 基础上增强 **Tabby / Electron 终端抗闪烁**（`terminal_compat` 模块）。Tabby 用户请运行 `./start-tabby.sh`，详见 [docs/TABBY.md](docs/TABBY.md)。
+
 # DeepSeek TUI
 
 > **面向 [DeepSeek V4](https://platform.deepseek.com) 的终端原生编程智能体：100 万 token 上下文、思考模式流式推理、前缀缓存感知。自包含 Rust 二进制发布——开箱即带 MCP 客户端、沙箱和持久化任务队列。**

@@ -1,3 +1,7 @@
+# AI-Agent-DeepSeek-TUI
+
+> **NickWilde-AI fork** — adds **Tabby / Electron terminal anti-flicker** (`terminal_compat`). Use `./start-tabby.sh`; see [docs/TABBY.md](docs/TABBY.md). Install with `./install.sh` (builds from source when Rust is available).
+
 # DeepSeek TUI
 
 > Terminal coding agent for DeepSeek V4. It runs from the `deepseek` command, streams reasoning blocks, edits local workspaces with approval gates, and includes an auto mode that chooses both model and thinking level per turn.

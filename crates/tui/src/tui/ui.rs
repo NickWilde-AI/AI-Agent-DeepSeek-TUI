@@ -5801,7 +5801,10 @@ fn draw_app_frame_inner(
     full_repaint: bool,
 ) -> Result<()> {
     terminal.backend_mut().set_palette_mode(app.ui_theme.mode);
-    let _ = terminal.backend_mut().write_all(BEGIN_SYNC_UPDATE);
+    let sync_output = crate::terminal_compat::supports_synchronized_output();
+    if sync_output {
+        let _ = terminal.backend_mut().write_all(BEGIN_SYNC_UPDATE);
+    }
 
     // Run fallible draw operations in a closure so END_SYNC_UPDATE is
     // always sent even if an intermediate step fails. Without this, a
@@ -5818,7 +5821,9 @@ fn draw_app_frame_inner(
     })();
 
     // Always end the synchronized update, regardless of success or failure.
-    let _ = terminal.backend_mut().write_all(END_SYNC_UPDATE);
+    if sync_output {
+        let _ = terminal.backend_mut().write_all(END_SYNC_UPDATE);
+    }
     let _ = terminal.backend_mut().flush();
     result
 }
@@ -6791,8 +6796,11 @@ fn reset_terminal_viewport(terminal: &mut AppTerminal) -> Result<()> {
     // Wrap the reset+clear sequence in DEC 2026 synchronized-output mode
     // (`\x1b[?2026h` … `\x1b[?2026l`) so GPU-accelerated terminals
     // (Ghostty, VSCode, Kitty, WezTerm) defer rendering until the whole
-    // frame is staged. Terminals that don't support it silently ignore.
-    let _ = terminal.backend_mut().write_all(BEGIN_SYNC_UPDATE);
+    // frame is staged. Electron emulators (Tabby, …) often flicker with it.
+    let sync_output = crate::terminal_compat::supports_synchronized_output();
+    if sync_output {
+        let _ = terminal.backend_mut().write_all(BEGIN_SYNC_UPDATE);
+    }
 
     let result = (|| -> Result<()> {
         terminal.backend_mut().write_all(TERMINAL_ORIGIN_RESET)?;
@@ -6802,7 +6810,9 @@ fn reset_terminal_viewport(terminal: &mut AppTerminal) -> Result<()> {
     })();
 
     // Always end the synchronized update, regardless of success or failure.
-    let _ = terminal.backend_mut().write_all(END_SYNC_UPDATE);
+    if sync_output {
+        let _ = terminal.backend_mut().write_all(END_SYNC_UPDATE);
+    }
     let _ = terminal.backend_mut().flush();
     result
 }
@@ -7856,7 +7866,7 @@ fn status_animation_interval_ms(app: &App) -> u64 {
     if app.low_motion {
         2_400
     } else {
-        UI_STATUS_ANIMATION_MS
+        crate::terminal_compat::status_animation_interval_ms()
     }
 }
 
